@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import email.utils
+import http.client
 import ipaddress
 import os
 import re
@@ -55,18 +56,22 @@ MAX_FEED_BYTES = 16 * 1024 * 1024
 REQUEST_DELAY = 1.0  # seconds between article requests, to be polite
 FALLBACK_AFTER_HOURS = 6  # still failing after this long: publish the summary instead
 
+RETRY_DELAYS = (3, 10)  # seconds to wait before the 2nd and 3rd attempt
+
 # Set by set_source().
-SITE = SOURCE_FEED = ""
+SITE = ""
+SOURCE_FEEDS: tuple[str, ...] = ()
 ARTICLE_RE = re.compile(r"(?!)")
 
 
 def set_source(domain: str) -> None:
-    global SITE, SOURCE_FEED, ARTICLE_RE
+    global SITE, SOURCE_FEEDS, ARTICLE_RE
     domain = domain.strip().lower()
     if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", domain):
         raise ValueError("SOURCE_DOMAIN must be a bare domain like example.com")
     SITE = f"https://www.{domain}"
-    SOURCE_FEED = f"https://rss.{domain}/"
+    # Two addresses serving the same summary feed; the second is the fallback.
+    SOURCE_FEEDS = (f"https://rss.{domain}/", f"{SITE}/backend.php")
     ARTICLE_RE = re.compile(rf"^{re.escape(SITE)}/articles/([a-z]+)/(\d+)\.htm$")
 
 
@@ -197,7 +202,7 @@ class _SafeRedirects(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_SafeRedirects())
 
 
-def fetch(url: str, max_bytes: int = MAX_PAGE_BYTES) -> bytes:
+def _fetch_once(url: str, max_bytes: int) -> bytes:
     _check_public_url(url)
     req = urllib.request.Request(url, headers={
         "User-Agent": USER_AGENT,
@@ -208,6 +213,26 @@ def fetch(url: str, max_bytes: int = MAX_PAGE_BYTES) -> bytes:
     if len(data) > max_bytes:
         raise ValueError("response too large")
     return data
+
+
+def is_transient(e: Exception) -> bool:
+    """Network hiccups worth retrying (dropped connections, timeouts, 5xx/429).
+    Not 404s or our own refusals (ValueError)."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code == 429 or e.code >= 500
+    return isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException))
+
+
+def fetch(url: str, max_bytes: int = MAX_PAGE_BYTES) -> bytes:
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            return _fetch_once(url, max_bytes)
+        except Exception as e:  # noqa: BLE001 - re-raised unless transient
+            if delay is None or not is_transient(e):
+                raise
+            warn(f"{type(e).__name__} from {urllib.parse.urlsplit(url).path or '/'}; retrying in {delay}s")
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def parse_xml(raw: bytes) -> ET.Element:
@@ -230,7 +255,15 @@ def _ts(rfc822: str | None) -> float | None:
 # Inputs: source feed and previously published feed
 # --------------------------------------------------------------------------- #
 def read_source_feed() -> list[dict]:
-    root = parse_xml(fetch(SOURCE_FEED))
+    for i, feed_url in enumerate(SOURCE_FEEDS):
+        try:
+            raw = fetch(feed_url)
+            break
+        except Exception as e:  # noqa: BLE001 - try the fallback address
+            if i == len(SOURCE_FEEDS) - 1 or not is_transient(e):
+                raise
+            warn(f"source feed address {i + 1} failed ({type(e).__name__}); trying the fallback")
+    root = parse_xml(raw)
     items, skipped = [], 0
     for it in root.iter("item"):
         link = (it.findtext("link") or "").strip()
@@ -542,15 +575,23 @@ def main() -> int:
     if args.image_proxy and not (args.image_proxy.startswith("https://") and "{url}" in args.image_proxy):
         error("--image-proxy must start with https:// and contain {url}")
         return 1
-    base_url = args.site_url.rstrip("/") + "/" if args.site_url else None
+    base_url = None
+    if args.site_url:  # lowercase the host so local and CI builds match byte for byte
+        p = urllib.parse.urlsplit(args.site_url.rstrip("/") + "/")
+        base_url = urllib.parse.urlunsplit((p.scheme, p.netloc.lower(), p.path, "", ""))
     previous = args.previous or (base_url + "all.xml" if base_url else None)
     args.out.mkdir(parents=True, exist_ok=True)
 
+    # Fatal on either input: nothing is written, the live feed stays as it is.
     try:
         known, previous_raw = load_previous(previous)
+    except Exception as e:  # noqa: BLE001
+        error(f"cannot read the previously published feed: {type(e).__name__}: {e}")
+        return 1
+    try:
         source_items = read_source_feed()
-    except Exception as e:  # noqa: BLE001 - fatal; nothing is written
-        error(f"cannot read inputs: {type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001
+        error(f"cannot read the source feed: {type(e).__name__}: {e}")
         return 1
     log(f"previous feed: {len(known)} items; source feed: {len(source_items)} items")
 

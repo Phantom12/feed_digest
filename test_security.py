@@ -211,6 +211,57 @@ def test_old_media_links_are_upgraded():
     assert m.upgrade_media_links(new) == new  # already-upgraded content is left alone
 
 
+def test_fetch_retries_only_transient_errors_and_falls_back():
+    import http.client
+    import urllib.error
+    calls = []
+    saved = m._fetch_once, m.RETRY_DELAYS, m.warn
+    m.RETRY_DELAYS, m.warn = (0, 0), (lambda msg: None)
+
+    def expect_raise(exc):
+        try:
+            m.fetch("https://a.example/")
+        except exc:
+            return
+        raise AssertionError(f"expected {exc.__name__}")
+
+    try:
+        def flaky(url, max_bytes):
+            calls.append(url)
+            if len(calls) < 3:
+                raise http.client.RemoteDisconnected("closed")
+            return b"ok"
+        m._fetch_once = flaky
+        assert m.fetch("https://a.example/") == b"ok" and len(calls) == 3
+
+        for exc, tries in [(ConnectionResetError(), 3),                                   # gives up after 3
+                           (urllib.error.HTTPError("u", 503, "busy", {}, None), 3),       # 5xx retried
+                           (urllib.error.HTTPError("u", 404, "missing", {}, None), 1),    # 404 not retried
+                           (ValueError("refusing non-public address"), 1)]:               # refusals not retried
+            calls.clear()
+
+            def failing(url, max_bytes, exc=exc):
+                calls.append(url)
+                raise exc
+            m._fetch_once = failing
+            expect_raise(type(exc))
+            assert len(calls) == tries, (exc, calls)
+
+        calls.clear()
+
+        def first_address_down(url, max_bytes):
+            calls.append(url)
+            if url == m.SOURCE_FEEDS[0]:
+                raise http.client.RemoteDisconnected("closed")
+            return (b"<rss><channel><item><title>t</title>"
+                    b"<link>https://www.example.com/articles/tech/5.htm</link></item></channel></rss>")
+        m._fetch_once = first_address_down
+        assert [i["id"] for i in m.read_source_feed()] == ["5"]
+        assert calls == [m.SOURCE_FEEDS[0]] * 3 + [m.SOURCE_FEEDS[1]], calls
+    finally:
+        m._fetch_once, m.RETRY_DELAYS, m.warn = saved
+
+
 def test_source_domain_validation():
     for bad in ["", "localhost", "example.com/x", "https://example.com", "a b.com"]:
         try:
