@@ -18,6 +18,7 @@ import email.utils
 import ipaddress
 import os
 import re
+import secrets
 import socket
 import sys
 import time
@@ -25,11 +26,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 
 import nh3
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
 SECTIONS = {
     "tech": "科技",
@@ -92,24 +93,59 @@ ALLOWED_ATTRS = {
 NUMERIC_ATTRS = {"width", "height", "colspan", "rowspan"}
 
 
+IFRAME_SANDBOX = "allow-scripts allow-same-origin allow-presentation allow-popups"
+# The only player URLs that may appear in the output. They are built by
+# classify_media() from validated IDs, never copied from the page.
+EMBED_SRC_RE = re.compile(
+    r"^(?:https://www\.youtube\.com/embed/[A-Za-z0-9_-]{11}"
+    r"|https://player\.vimeo\.com/video/\d{1,12}"
+    r"|https://player\.bilibili\.com/player\.html\?bvid=BV[A-Za-z0-9]{10}&autoplay=0)$"
+)
+
+
 def _attr_filter(tag: str, attr: str, value: str) -> str | None:
     if attr in NUMERIC_ATTRS:
         return value if value.isdigit() and len(value) <= 5 else None
+    if tag == "iframe" and attr == "src":
+        return value if EMBED_SRC_RE.match(value) else None
     return value
 
 
-SANITIZER = nh3.Cleaner(
-    tags=ALLOWED_TAGS,
-    clean_content_tags=REMOVE_WITH_CONTENT,
-    attributes=ALLOWED_ATTRS,
+_COMMON = dict(
     attribute_filter=_attr_filter,
     url_schemes={"http", "https"},
     url_relative="deny",
     link_rel="noopener noreferrer nofollow",
-    # Only these exact values; extract_article() adds them. (nh3's
-    # set_tag_attribute_values would emit them in a random order per process.)
-    tag_attribute_values={"img": {"loading": {"lazy"}, "referrerpolicy": {"no-referrer"}}},
     strip_comments=True,
+)
+# Only these exact values; the code adds them. (nh3's set_tag_attribute_values
+# would emit them in a random order per process.)
+_IMG_VALUES = {"loading": {"lazy"}, "referrerpolicy": {"no-referrer"}}
+
+# For untrusted HTML from the source: no players of any kind.
+SANITIZER = nh3.Cleaner(
+    tags=ALLOWED_TAGS,
+    clean_content_tags=REMOVE_WITH_CONTENT,
+    attributes=ALLOWED_ATTRS,
+    tag_attribute_values={"img": _IMG_VALUES},
+    **_COMMON,
+)
+
+# For our own assembled output: additionally allows the players media_html()
+# builds. Iframes keep their src only if it matches EMBED_SRC_RE exactly.
+OUTPUT_SANITIZER = nh3.Cleaner(
+    tags=ALLOWED_TAGS | {"iframe", "video"},
+    clean_content_tags=REMOVE_WITH_CONTENT - {"iframe", "video"},
+    attributes={**ALLOWED_ATTRS,
+                "iframe": {"src", "width", "height", "title"},
+                "video": {"src", "width", "controls"}},
+    tag_attribute_values={
+        "img": _IMG_VALUES,
+        "iframe": {"loading": {"lazy"}, "referrerpolicy": {"strict-origin-when-cross-origin"},
+                   "sandbox": {IFRAME_SANDBOX}, "allowfullscreen": {""}},
+        "video": {"preload": {"none"}},
+    },
+    **_COMMON,
 )
 
 # XML 1.0 forbids most control characters; strip them so the feed always parses.
@@ -267,7 +303,8 @@ def load_previous(src: str | None) -> tuple[dict[str, dict], bytes | None]:
             "source": it.findtext(f"{{{NS['dc']}}}creator") or "",
             "summary": it.findtext("description") or "",
             # Our own earlier output, but sanitise again anyway.
-            "content": SANITIZER.clean(it.findtext(f"{{{NS['content']}}}encoded") or ""),
+            "content": OUTPUT_SANITIZER.clean(
+                upgrade_media_links(it.findtext(f"{{{NS['content']}}}encoded") or "")),
         }
     return known, raw
 
@@ -279,11 +316,77 @@ def _abs(url: str, base: str) -> str:
     return urllib.parse.urljoin(base, url.strip())
 
 
-def _video_link(src: str) -> str:
-    m = re.match(r"^https?://(?:www\.)?youtube(?:-nocookie)?\.com/embed/([\w-]+)", src)
-    if m:
-        return f"https://www.youtube.com/watch?v={m.group(1)}"
-    return src
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com",
+                 "youtube-nocookie.com", "www.youtube-nocookie.com"}
+VIDEO_FILE_RE = re.compile(r"\.(?:mp4|webm|m4v|mov)$", re.I)
+
+
+def classify_media(src: str) -> dict | None:
+    """Describe an embedded player: a short link + label, plus a player we can
+    rebuild safely ("iframe" for known providers, "video" for plain files)."""
+    u = urllib.parse.urlsplit(src)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return None
+    host = u.hostname.lower()
+    q = urllib.parse.parse_qs(u.query)
+
+    def first(key: str) -> str:
+        return (q.get(key) or [""])[0]
+
+    yt = None
+    if host in YOUTUBE_HOSTS:
+        m = re.fullmatch(r"/(?:embed|shorts)/([A-Za-z0-9_-]{11})/?", u.path)
+        if m:
+            yt = m.group(1)
+        elif u.path == "/watch" and re.fullmatch(r"[A-Za-z0-9_-]{11}", first("v")):
+            yt = first("v")
+    elif host == "youtu.be":
+        m = re.fullmatch(r"/([A-Za-z0-9_-]{11})", u.path)
+        yt = m.group(1) if m else None
+    if yt:
+        return {"label": "视频（YouTube）", "link": f"https://www.youtube.com/watch?v={yt}",
+                "iframe": f"https://www.youtube.com/embed/{yt}"}
+    if host == "player.vimeo.com":
+        m = re.fullmatch(r"/video/(\d{1,12})", u.path)
+        if m:
+            return {"label": "视频（Vimeo）", "link": f"https://vimeo.com/{m.group(1)}",
+                    "iframe": f"https://player.vimeo.com/video/{m.group(1)}"}
+    if host == "player.bilibili.com":
+        if re.fullmatch(r"BV[A-Za-z0-9]{10}", first("bvid")):
+            bvid = first("bvid")
+            return {"label": "视频（哔哩哔哩）", "link": f"https://www.bilibili.com/video/{bvid}",
+                    "iframe": f"https://player.bilibili.com/player.html?bvid={bvid}&autoplay=0"}
+        if first("aid").isdigit():
+            return {"label": "视频（哔哩哔哩）", "link": f"https://www.bilibili.com/video/av{first('aid')}"}
+    if host in ("platform.twitter.com", "platform.x.com") and first("id").isdigit():
+        # X embeds need X's own script, which readers don't run: link only.
+        return {"label": "X 帖子", "link": f"https://x.com/i/status/{first('id')}"}
+    if VIDEO_FILE_RE.search(u.path):
+        return {"label": "视频", "link": src, "video": src}
+    return {"label": f"嵌入内容（{host}）", "link": src}
+
+
+def media_html(src: str) -> str:
+    info = classify_media(src)
+    if info is None:
+        return ""
+    out = ""
+    if "iframe" in info:
+        out = (f'<iframe src="{escape(info["iframe"])}" width="640" height="360" '
+               f'title="{escape(info["label"])}" loading="lazy" '
+               f'referrerpolicy="strict-origin-when-cross-origin" sandbox="{IFRAME_SANDBOX}" '
+               f'allowfullscreen=""></iframe>')
+    elif "video" in info:
+        out = f'<video src="{escape(info["video"])}" controls="" preload="none" width="640"></video>'
+    return out + f'<p><a href="{escape(info["link"])}">▶ {escape(info["label"])}</a></p>'
+
+
+# Format used before players were embedded: '▶ 视频：<full url>'.
+_OLD_MEDIA_LINK = re.compile(r'<p><a href="([^"]+)" rel="noopener noreferrer nofollow">▶ 视频：[^<]*</a></p>')
+
+
+def upgrade_media_links(content: str) -> str:
+    return _OLD_MEDIA_LINK.sub(lambda m: media_html(unescape(m.group(1))), content)
 
 
 def image_url(src: str, proxy: str) -> str:
@@ -300,20 +403,25 @@ def extract_article(page: bytes, url: str, proxy: str) -> dict:
     for junk in soup.select(".topic, .article-topic, .article-global, script, style, ins"):
         junk.decompose()
 
-    # Replace embedded players with plain links (iframes are not allowed in the output).
-    for frame in body.find_all(["iframe", "video", "embed"]):
-        src = frame.get("src") or ""
-        if not src and frame.find("source"):
-            src = frame.find("source").get("src") or ""
-        if src:
-            link = _video_link(_abs(src, url))
-            p = soup.new_tag("p")
-            a = soup.new_tag("a", href=link)
-            a.string = f"▶ 视频：{link}"
-            p.append(a)
-            frame.replace_with(p)
-        else:
-            frame.decompose()
+    # Embedded players: swap each for a placeholder token. The untrusted HTML is
+    # sanitised with no players allowed; then each token is replaced by a player
+    # rebuilt from a validated ID (media_html), and the result is checked again.
+    media: dict[str, str] = {}
+    nonce = secrets.token_hex(6)
+    for container in (summary, body):
+        if container is None:
+            continue
+        for frame in container.find_all(["iframe", "video", "embed"]):
+            src = frame.get("src") or ""
+            if not src and frame.find("source"):
+                src = frame.find("source").get("src") or ""
+            replacement = media_html(_abs(src, url)) if src else ""
+            if not replacement:
+                frame.decompose()
+                continue
+            token = f"MEDIA{nonce}N{len(media)}"
+            media[token] = replacement
+            frame.replace_with(NavigableString(token))
 
     for container in (summary, body):
         if container is None:
@@ -342,12 +450,18 @@ def extract_article(page: bytes, url: str, proxy: str) -> dict:
 
     summary_html = summary.decode_contents() if summary else ""
     footer = f'<p>稿源：{escape(source or "原站")} · <a href="{escape(url)}">原文链接</a></p>'
+    content = SANITIZER.clean(summary_html + body.decode_contents() + footer)
+    for token, replacement in media.items():
+        content = content.replace(token, replacement)
+    summary_text = summary.get_text(" ", strip=True) if summary else ""
+    for token in media:
+        summary_text = summary_text.replace(token, "")
     return {
         "title": text_of("header.title h1"),
         "source": source,
         "page_pub": pub,
-        "summary": summary.get_text(" ", strip=True) if summary else "",
-        "content": SANITIZER.clean(summary_html + body.decode_contents() + footer),
+        "summary": summary_text,
+        "content": OUTPUT_SANITIZER.clean(content),
     }
 
 

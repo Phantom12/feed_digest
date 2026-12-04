@@ -75,20 +75,36 @@ HOSTILE_PAGE = """<html><body><header class="title"><h1>T</h1><div class="meta">
 <div id="artibody"><script>alert(1)</script>
 <p><img src="//img.example.com/a.jpg" onerror="alert(1)"></p>
 <p><img src="javascript:alert(1)"><img src="data:image/png;base64,AAAA"></p>
-<iframe src="//www.youtube.com/embed/abc_123"></iframe>
+<p><iframe src="//www.youtube.com/embed/abcDEF12345" onload="alert(1)" sandbox="allow-top-navigation"></iframe></p>
+<iframe src="https://www.youtube.com.evil.example/embed/abcDEF12345"></iframe>
+<iframe src="javascript:alert(1)"></iframe>
+<iframe src="https://platform.twitter.com/embed/Tweet.html?dnt=true&amp;id=123456789&amp;lang=en"></iframe>
+<video autoplay onplay="x()"><source src="https://v.example.com/clip.mp4"></video>
 <p><a href="/articles/tech/1.htm" onmouseover="x()">rel</a></p>
 <div style="position:fixed">x</div></div></body></html>"""
+
+YT_IFRAME = ('<iframe src="https://www.youtube.com/embed/abcDEF12345" width="640" height="360" '
+             'title="视频（YouTube）" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" '
+             f'sandbox="{m.IFRAME_SANDBOX}" allowfullscreen=""></iframe>')
 
 
 def test_extract_hostile_page():
     proxy = "https://wsrv.nl/?url={url}&w=1600"
     art = m.extract_article(HOSTILE_PAGE.encode(), ARTICLE, proxy)
     c = art["content"]
-    for bad in FORBIDDEN + ["onclick", "onmouseover", "t.png"]:
+    allowed_here = {"<iframe"}  # exactly one, rebuilt by us (checked below)
+    for bad in [b for b in FORBIDDEN if b not in allowed_here] + ["onclick", "onmouseover", "t.png",
+                                                                 "autoplay", "allow-top-navigation"]:
         assert bad not in c.lower(), f"{bad!r} survived: {c}"
     assert 'src="https://wsrv.nl/?url=https%3A%2F%2Fimg.example.com%2Fa.jpg&amp;w=1600"' in c, c
     assert c.count("<img") == 1, c  # javascript:/data: images dropped
-    assert 'href="https://www.youtube.com/watch?v=abc_123"' in c
+    # Players: YouTube rebuilt from its ID; the look-alike host and javascript: are not embedded.
+    assert c.count("<iframe") == 1 and YT_IFRAME in c, c
+    assert '<a href="https://www.youtube.com/watch?v=abcDEF12345" rel="noopener noreferrer nofollow">▶ 视频（YouTube）</a>' in c
+    assert "▶ 嵌入内容（www.youtube.com.evil.example）" in c
+    assert '<a href="https://x.com/i/status/123456789" rel="noopener noreferrer nofollow">▶ X 帖子</a>' in c
+    assert '<video src="https://v.example.com/clip.mp4" controls="" preload="none" width="640"></video>' in c
+    assert "MEDIA" not in c  # every placeholder was replaced
     assert 'href="https://www.example.com/articles/tech/1.htm"' in c
     assert art["source"] == "S" and art["title"] == "T"
     # Hotlink mode keeps the original URL.
@@ -132,6 +148,49 @@ def test_sanitizer_is_deterministic_across_processes():
                            check=True, cwd=Path(__file__).parent).stdout for _ in range(6)}
     assert len(outs) == 1, "sanitised output differs between processes"
     assert b'loading="lazy" referrerpolicy="no-referrer"' in outs.pop()
+
+
+def test_output_sanitizer_rejects_foreign_players():
+    O = m.OUTPUT_SANITIZER.clean
+    for hostile in [
+        '<iframe src="https://evil.example/x" onload="alert(1)"></iframe>',
+        '<iframe src="https://www.youtube.com/embed/abcDEF12345?autoplay=1"></iframe>',
+        '<iframe src="https://www.youtube.com/embed/abcDEF12345" sandbox="allow-top-navigation"></iframe>',
+        '<iframe srcdoc="<script>alert(1)</script>"></iframe>',
+        '<video src="javascript:alert(1)" autoplay onplay="x()"></video>',
+    ]:
+        out = O(hostile).lower()
+        for bad in ["evil", "autoplay", "onload", "onplay", "javascript:", "srcdoc", "<script",
+                    "allow-top-navigation"]:
+            assert bad not in out, f"{bad!r} survived: {out}"
+    # Our own players pass through unchanged (apart from rel on links).
+    assert YT_IFRAME in O(m.media_html("https://www.youtube.com/embed/abcDEF12345"))
+
+
+def test_classify_media():
+    c = m.classify_media
+    assert c("https://youtu.be/abcDEF12345")["iframe"] == "https://www.youtube.com/embed/abcDEF12345"
+    assert c("https://www.youtube-nocookie.com/embed/abcDEF12345")["link"] == "https://www.youtube.com/watch?v=abcDEF12345"
+    assert c("https://player.vimeo.com/video/123")["iframe"] == "https://player.vimeo.com/video/123"
+    assert c("https://player.bilibili.com/player.html?bvid=BV13RkqzJELJ&page=1")["iframe"] == \
+        "https://player.bilibili.com/player.html?bvid=BV13RkqzJELJ&autoplay=0"
+    assert "iframe" not in c("https://www.youtube.com/embed/short")  # bad ID: link only
+    assert "iframe" not in c("https://youtube.com.evil.example/embed/abcDEF12345")
+    assert c("https://platform.twitter.com/embed/Tweet.html?id=42")["link"] == "https://x.com/i/status/42"
+    assert c("https://cdn.example.com/a.MP4?x=1")["video"] == "https://cdn.example.com/a.MP4?x=1"
+    assert c("javascript:alert(1)") is None and c("data:text/html,x") is None
+    for d in (c("https://youtu.be/abcDEF12345"), c("https://player.vimeo.com/video/9"),
+              c("https://player.bilibili.com/player.html?bvid=BV13RkqzJELJ")):
+        assert m.EMBED_SRC_RE.match(d["iframe"]), d
+
+
+def test_old_media_links_are_upgraded():
+    old = ('<p>x</p><p><a href="https://player.bilibili.com/player.html?bvid=BV13RkqzJELJ&amp;page=1" '
+           'rel="noopener noreferrer nofollow">▶ 视频：https://player.bilibili.com/player.html?bvid=BV13RkqzJELJ&amp;page=1</a></p>')
+    new = m.OUTPUT_SANITIZER.clean(m.upgrade_media_links(old))
+    assert '<iframe src="https://player.bilibili.com/player.html?bvid=BV13RkqzJELJ&amp;autoplay=0"' in new, new
+    assert "▶ 视频（哔哩哔哩）" in new and "视频：" not in new
+    assert m.upgrade_media_links(new) == new  # already-upgraded content is left alone
 
 
 def test_source_domain_validation():
