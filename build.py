@@ -131,19 +131,18 @@ SANITIZER = nh3.Cleaner(
     **_COMMON,
 )
 
-# For our own assembled output: additionally allows the players media_html()
-# builds. Iframes keep their src only if it matches EMBED_SRC_RE exactly.
+# For our own assembled output: additionally allows the sandboxed provider
+# players media_html() builds. Iframes keep their src only if it matches
+# EMBED_SRC_RE exactly. No <video>/<audio>: files from arbitrary hosts are only
+# ever linked, never auto-loaded into the reader.
 OUTPUT_SANITIZER = nh3.Cleaner(
-    tags=ALLOWED_TAGS | {"iframe", "video"},
-    clean_content_tags=REMOVE_WITH_CONTENT - {"iframe", "video"},
-    attributes={**ALLOWED_ATTRS,
-                "iframe": {"src", "width", "height", "title"},
-                "video": {"src", "width", "controls"}},
+    tags=ALLOWED_TAGS | {"iframe"},
+    clean_content_tags=REMOVE_WITH_CONTENT - {"iframe"},
+    attributes={**ALLOWED_ATTRS, "iframe": {"src", "width", "height", "title"}},
     tag_attribute_values={
         "img": _IMG_VALUES,
         "iframe": {"loading": {"lazy"}, "referrerpolicy": {"strict-origin-when-cross-origin"},
                    "sandbox": {IFRAME_SANDBOX}, "allowfullscreen": {""}},
-        "video": {"preload": {"none"}},
     },
     **_COMMON,
 )
@@ -321,9 +320,13 @@ YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com",
 VIDEO_FILE_RE = re.compile(r"\.(?:mp4|webm|m4v|mov)$", re.I)
 
 
-def classify_media(src: str) -> dict | None:
-    """Describe an embedded player: a short link + label, plus a player we can
-    rebuild safely ("iframe" for known providers, "video" for plain files)."""
+AUDIO_FILE_RE = re.compile(r"\.(?:mp3|m4a|aac|ogg|oga|opus|wav|flac)$", re.I)
+
+
+def classify_media(src: str, tag: str = "iframe") -> dict | None:
+    """Describe an embed: a short link + label, plus "iframe" (a sandboxed
+    player URL) only for the known providers. `tag` is the element it came from
+    (iframe, embed, object, video, audio), used for the label of unknown sources."""
     u = urllib.parse.urlsplit(src)
     if u.scheme not in ("http", "https") or not u.hostname:
         return None
@@ -361,13 +364,16 @@ def classify_media(src: str) -> dict | None:
     if host in ("platform.twitter.com", "platform.x.com") and first("id").isdigit():
         # X embeds need X's own script, which readers don't run: link only.
         return {"label": "X 帖子", "link": f"https://x.com/i/status/{first('id')}"}
-    if VIDEO_FILE_RE.search(u.path):
-        return {"label": "视频", "link": src, "video": src}
+    # Anything else is linked, never embedded.
+    if tag == "audio" or AUDIO_FILE_RE.search(u.path):
+        return {"label": "音频", "link": src}
+    if tag == "video" or VIDEO_FILE_RE.search(u.path):
+        return {"label": "视频", "link": src}
     return {"label": f"嵌入内容（{host}）", "link": src}
 
 
-def media_html(src: str) -> str:
-    info = classify_media(src)
+def media_html(src: str, tag: str = "iframe") -> str:
+    info = classify_media(src, tag)
     if info is None:
         return ""
     out = ""
@@ -376,8 +382,6 @@ def media_html(src: str) -> str:
                f'title="{escape(info["label"])}" loading="lazy" '
                f'referrerpolicy="strict-origin-when-cross-origin" sandbox="{IFRAME_SANDBOX}" '
                f'allowfullscreen=""></iframe>')
-    elif "video" in info:
-        out = f'<video src="{escape(info["video"])}" controls="" preload="none" width="640"></video>'
     return out + f'<p><a href="{escape(info["link"])}">▶ {escape(info["label"])}</a></p>'
 
 
@@ -411,11 +415,11 @@ def extract_article(page: bytes, url: str, proxy: str) -> dict:
     for container in (summary, body):
         if container is None:
             continue
-        for frame in container.find_all(["iframe", "video", "embed"]):
-            src = frame.get("src") or ""
+        for frame in container.find_all(["iframe", "video", "audio", "embed", "object"]):
+            src = frame.get("src") or frame.get("data") or ""
             if not src and frame.find("source"):
                 src = frame.find("source").get("src") or ""
-            replacement = media_html(_abs(src, url)) if src else ""
+            replacement = media_html(_abs(src, url), frame.name) if src else ""
             if not replacement:
                 frame.decompose()
                 continue

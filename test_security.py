@@ -43,7 +43,7 @@ PAYLOADS = [
 FORBIDDEN = [
     "<script", "onerror", "onload", "javascript:", "vbscript:", "data:text",
     "<iframe", "<object", "<embed", "<svg", "<math", "<form", "<input", "style=",
-    "<meta", "<link", "<base", 'height="100%',
+    "<meta", "<link", "<base", 'height="100%', "<video", "<audio",
 ]
 
 
@@ -80,6 +80,10 @@ HOSTILE_PAGE = """<html><body><header class="title"><h1>T</h1><div class="meta">
 <iframe src="javascript:alert(1)"></iframe>
 <iframe src="https://platform.twitter.com/embed/Tweet.html?dnt=true&amp;id=123456789&amp;lang=en"></iframe>
 <video autoplay onplay="x()"><source src="https://v.example.com/clip.mp4"></video>
+<video src="https://v.example.com/live/index.m3u8"></video>
+<audio src="https://a.example.com/pod.mp3" autoplay controls></audio>
+<object data="https://o.example.com/x.swf"></object>
+<object data="data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;"></object>
 <p><a href="/articles/tech/1.htm" onmouseover="x()">rel</a></p>
 <div style="position:fixed">x</div></div></body></html>"""
 
@@ -103,7 +107,12 @@ def test_extract_hostile_page():
     assert '<a href="https://www.youtube.com/watch?v=abcDEF12345" rel="noopener noreferrer nofollow">▶ 视频（YouTube）</a>' in c
     assert "▶ 嵌入内容（www.youtube.com.evil.example）" in c
     assert '<a href="https://x.com/i/status/123456789" rel="noopener noreferrer nofollow">▶ X 帖子</a>' in c
-    assert '<video src="https://v.example.com/clip.mp4" controls="" preload="none" width="640"></video>' in c
+    # Files from arbitrary hosts are linked, never embedded.
+    assert '<a href="https://v.example.com/clip.mp4" rel="noopener noreferrer nofollow">▶ 视频</a>' in c
+    assert '<a href="https://v.example.com/live/index.m3u8" rel="noopener noreferrer nofollow">▶ 视频</a>' in c
+    assert '<a href="https://a.example.com/pod.mp3" rel="noopener noreferrer nofollow">▶ 音频</a>' in c
+    assert '<a href="https://o.example.com/x.swf" rel="noopener noreferrer nofollow">▶ 嵌入内容（o.example.com）</a>' in c
+    assert "data:" not in c and "<object" not in c
     assert "MEDIA" not in c  # every placeholder was replaced
     assert 'href="https://www.example.com/articles/tech/1.htm"' in c
     assert art["source"] == "S" and art["title"] == "T"
@@ -161,7 +170,7 @@ def test_output_sanitizer_rejects_foreign_players():
     ]:
         out = O(hostile).lower()
         for bad in ["evil", "autoplay", "onload", "onplay", "javascript:", "srcdoc", "<script",
-                    "allow-top-navigation"]:
+                    "allow-top-navigation", "<video"]:
             assert bad not in out, f"{bad!r} survived: {out}"
     # Our own players pass through unchanged (apart from rel on links).
     assert YT_IFRAME in O(m.media_html("https://www.youtube.com/embed/abcDEF12345"))
@@ -177,7 +186,16 @@ def test_classify_media():
     assert "iframe" not in c("https://www.youtube.com/embed/short")  # bad ID: link only
     assert "iframe" not in c("https://youtube.com.evil.example/embed/abcDEF12345")
     assert c("https://platform.twitter.com/embed/Tweet.html?id=42")["link"] == "https://x.com/i/status/42"
-    assert c("https://cdn.example.com/a.MP4?x=1")["video"] == "https://cdn.example.com/a.MP4?x=1"
+    # Unknown sources: labelled link only, never a player.
+    for src, tag, label in [
+        ("https://cdn.example.com/a.MP4?x=1", "iframe", "视频"),
+        ("https://cdn.example.com/live.m3u8", "video", "视频"),
+        ("https://cdn.example.com/pod.mp3", "iframe", "音频"),
+        ("https://cdn.example.com/play?id=1", "audio", "音频"),
+        ("https://x.example/y", "object", "嵌入内容（x.example）"),
+    ]:
+        d = c(src, tag)
+        assert d == {"label": label, "link": src}, (src, tag, d)
     assert c("javascript:alert(1)") is None and c("data:text/html,x") is None
     for d in (c("https://youtu.be/abcDEF12345"), c("https://player.vimeo.com/video/9"),
               c("https://player.bilibili.com/player.html?bvid=BV13RkqzJELJ")):
