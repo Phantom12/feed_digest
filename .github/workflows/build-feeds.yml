@@ -2,7 +2,7 @@ name: Build feeds
 
 on:
   schedule:
-    - cron: "13,43 * * * *" # every 30 min; GitHub may delay scheduled runs a little
+    - cron: "6,36 * * * *" # every 30 min; GitHub may delay scheduled runs a little
   workflow_dispatch:
 
 permissions: {} # each job gets only what it needs
