@@ -1,0 +1,5 @@
+.venv/
+work/
+public/
+__pycache__/
+NOTES.local.md

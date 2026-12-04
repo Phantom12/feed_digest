@@ -1,0 +1,77 @@
+name: Build feeds
+
+on:
+  schedule:
+    - cron: "7,37 * * * *" # every 30 min; GitHub may delay scheduled runs a little
+  workflow_dispatch:
+
+permissions: {} # each job gets only what it needs
+
+concurrency:
+  group: build-feeds
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # only for the rare keepalive commit below
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # token is passed only to the step that pushes
+
+      - name: Install dependencies (hash-pinned wheels only)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet --require-hashes --only-binary=:all: -r requirements.txt
+
+      - name: Self-test
+        run: .venv/bin/python test_security.py
+
+      - name: Build
+        id: build
+        env:
+          SOURCE_DOMAIN: ${{ secrets.SOURCE_DOMAIN }}
+          SITE_URL: ${{ vars.SITE_URL || format('https://{0}.github.io/{1}/', github.repository_owner, github.event.repository.name) }}
+          IMAGE_PROXY: ${{ vars.IMAGE_PROXY }}
+        run: .venv/bin/python build.py --out public
+
+      - name: Keep the schedule alive
+        # GitHub pauses schedules in public repos after 60 days without commits.
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 45 * 86400 )) ]; then
+            date -u +%F > .github/keepalive
+            git add .github/keepalive
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -m "Keepalive"
+            git push --quiet "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF}"
+          fi
+
+      - name: Upload site
+        if: steps.build.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
