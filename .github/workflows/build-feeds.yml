@@ -2,8 +2,13 @@ name: Build feeds
 
 on:
   schedule:
-    - cron: "6,36 * * * *" # every 30 min; GitHub may delay scheduled runs a little
+    - cron: "32 * * * *" # hourly backup; the main trigger is an external workflow_dispatch at :17 and :47
   workflow_dispatch:
+    inputs:
+      fresh:
+        description: "Start an empty feed if the published all.xml is missing or unreadable"
+        type: boolean
+        default: false
 
 permissions: {} # each job gets only what it needs
 
@@ -12,17 +17,70 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  gate:
+    # A scheduled (backup) run is skipped when a dispatched run of this workflow
+    # (the external trigger or a manual run) succeeded in the last 25 minutes.
+    # Dispatched runs always build. Fails open: if the check fails, or this whole
+    # job fails, the run builds anyway. Touches no untrusted input.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Check for a recent successful run
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+          DECIDE: |
+            import json, os, sys
+            from datetime import datetime, timedelta, timezone
+            runs = json.load(open(sys.argv[1]))["workflow_runs"]
+            now = datetime.now(timezone.utc)
+            for r in runs:
+                age = now - datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+                if r["id"] != int(os.environ["RUN_ID"]) and r["event"] == "workflow_dispatch" \
+                        and r["conclusion"] == "success" and age < timedelta(minutes=25):
+                    print(f"dispatched run {r['id']} succeeded {age.seconds // 60} min ago", file=sys.stderr)
+                    print("true")
+                    break
+            else:
+                print("false")
+        run: |
+          skip=false
+          if [ "$EVENT" = schedule ]; then
+            if timeout 60 gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-feeds.yml/runs?per_page=20" \
+                > "$RUNNER_TEMP/runs.json"; then
+              skip=$(python3 -c "$DECIDE" "$RUNNER_TEMP/runs.json") || skip=error
+            else
+              skip=error
+            fi
+            if [ "$skip" != true ] && [ "$skip" != false ]; then
+              echo "::warning::Could not check recent runs; building anyway"
+              skip=false
+            fi
+          fi
+          echo "skip=$skip"
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: gate
+    # !cancelled() replaces the implicit success(), so a failed gate job still builds.
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write # only for the rare keepalive commit below
+      contents: read
     outputs:
       changed: ${{ steps.build.outputs.changed }}
+      fetch_alert: ${{ steps.build.outputs.fetch_alert }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false # token is passed only to the step that pushes
+          persist-credentials: false
 
       - name: Install dependencies (hash-pinned wheels only)
         run: |
@@ -38,22 +96,10 @@ jobs:
           SOURCE_DOMAIN: ${{ secrets.SOURCE_DOMAIN }}
           SITE_URL: ${{ vars.SITE_URL || format('https://{0}.github.io/{1}/', github.repository_owner, github.event.repository.name) }}
           IMAGE_PROXY: ${{ vars.IMAGE_PROXY }}
-        run: .venv/bin/python build.py --out public
-
-      - name: Keep the schedule alive
-        # GitHub pauses schedules in public repos after 60 days without commits.
-        env:
-          TOKEN: ${{ github.token }}
+          FRESH: ${{ inputs.fresh }}
         run: |
-          last=$(git log -1 --format=%ct)
-          if [ $(( $(date +%s) - last )) -gt $(( 45 * 86400 )) ]; then
-            date -u +%F > .github/keepalive
-            git add .github/keepalive
-            git -c user.name="github-actions[bot]" \
-                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-                commit -m "Keepalive"
-            git push --quiet "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF}"
-          fi
+          if [ "$FRESH" = true ]; then set -- --fresh; fi
+          .venv/bin/python build.py --out public "$@"
 
       - name: Upload site
         if: steps.build.outputs.changed == 'true'
@@ -63,7 +109,9 @@ jobs:
 
   deploy:
     needs: build
-    if: needs.build.outputs.changed == 'true'
+    # Explicit status check: the implicit success() also looks at the gate job
+    # (an ancestor), so a failed gate would otherwise block the deploy.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -75,3 +123,48 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  alert:
+    # Every article fetch failed (blocked?). The feed was still published, with
+    # summaries for articles failing for over 6 hours; this makes the run fail visibly.
+    needs: [build, deploy]
+    # Runs whether deploy ran, was skipped or failed, and whatever the gate did.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.fetch_alert == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report failed article fetches
+        run: |
+          echo "::error::Every article fetch in this run failed (blocked?). See the build job's warnings."
+          exit 1
+
+  keepalive:
+    # GitHub pauses schedules in public repos after 60 days without commits.
+    # A separate git-only job, so the job that parses untrusted input can't push.
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # the token is passed only to the push below
+
+      - name: Commit if the last commit is over 45 days old
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 45 * 86400 )) ]; then
+            date -u +%F > .github/keepalive
+            git add .github/keepalive
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -m "Keepalive"
+            # Not fatal (e.g. main moved on meanwhile): a later run tries again.
+            git push --quiet "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF}" ||
+              echo "::warning::Keepalive push failed; a later run will try again"
+          fi
